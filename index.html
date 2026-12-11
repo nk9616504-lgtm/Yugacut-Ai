@@ -2124,12 +2124,20 @@
     async function startVideoExport(shareAfter) {
       if (state.isExporting) return;
       if (typeof MediaRecorder === 'undefined' || !canvas.captureStream) { showToast('Export is not supported in this browser. Try Chrome.'); return; }
+      if (!state.totalDuration || state.totalDuration <= 0) { showToast('Add a video, photo, or audio clip first!'); return; }
       const btn = $('ycStartExportBtn'), wrap = $('ycExportProgressWrap'), bar = $('ycExportBar'), status = $('ycExportStatus');
       btn.disabled = true; wrap.classList.remove('hidden'); bar.style.width = '0%'; status.textContent = 'Preparing audio mix...';
       exportAbort = false; state.isExporting = true; pausePlayback();
 
       const prevRS = RS, resVal = parseInt($('ycExportRes').value, 10) || 720, fps = parseInt($('ycExportFps').value, 10) || 30;
       let mixCtx = null, wake = null, rec = null, timer = null;
+      const hasVidAudioPre = !state.mutedGlobal && state.clips.some(c => c.type === 'video' && (c.volume ?? 1) > 0);
+      if (state.audioClips.length || hasVidAudioPre) {
+        try {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (AC) { mixCtx = new AC(); if (mixCtx.state === 'suspended') mixCtx.resume().catch(() => {}); }
+        } catch (e) {}
+      }
       try { wake = navigator.wakeLock ? await navigator.wakeLock.request('screen') : null; } catch (e) {}
       try {
         setRenderScale(resVal / Math.min(VW, VH)); drawFrame();
@@ -2138,7 +2146,7 @@
         try {
           const hasVidAudio = !state.mutedGlobal && state.clips.some(c => c.type === 'video' && (c.volume ?? 1) > 0);
           if (state.audioClips.length || hasVidAudio) {
-            mixCtx = new (window.AudioContext || window.webkitAudioContext)(); if (mixCtx.state === 'suspended') await mixCtx.resume();
+            if (!mixCtx) mixCtx = new (window.AudioContext || window.webkitAudioContext)(); if (mixCtx.state === 'suspended') await mixCtx.resume();
             const dest = mixCtx.createMediaStreamDestination(); let masterOut = dest;
             if (state.audioEq && state.audioEq !== 'flat') {
               const eq = mixCtx.createBiquadFilter();
@@ -2220,7 +2228,7 @@
         await donePromise;
         if (exportAbort) throw new Error('aborted');
 
-        const type = (mime || 'video/webm').split(';')[0], ext = type === 'video/mp4' ? 'mp4' : 'webm', blob = new Blob(chunks, { type }), fileName = `YugaCut_${Date.now()}.${ext}`;
+        const type = ((rec && rec.mimeType) || mime || 'video/webm').split(';')[0], ext = type.includes('mp4') ? 'mp4' : 'webm', blob = new Blob(chunks, { type }), fileName = `YugaCut_${Date.now()}.${ext}`;
         if (!blob.size) throw new Error('empty');
         bar.style.width = '100%';
         if (shareAfter && navigator.share) {
