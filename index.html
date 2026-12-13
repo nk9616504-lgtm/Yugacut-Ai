@@ -159,7 +159,7 @@
       background: radial-gradient(circle at 50% 42%, #e9edf5 0%, #dde3ee 80%) !important;
     }
   </style>
-<script src="/_aistudio-iframe.js?v=b4dec409"></script></head>
+</head>
 <body class="yc-dark min-h-screen flex flex-col select-none">
   <!-- Instant Splash -->
   <div id="ycSplash" style="position:fixed;inset:0;z-index:9999;background:radial-gradient(circle at 50% 35%,#1a1f32,#090b10);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;transition:opacity .28s ease;">
@@ -331,7 +331,7 @@
       <div id="ycStageWrap" class="relative bg-black rounded-xl overflow-hidden flex items-center justify-center" style="width: 210px; height: 360px;">
         <canvas id="ycPreviewCanvas" width="540" height="960" class="w-full h-full object-contain touch-none cursor-move"></canvas>
         <div id="ycEmptyTap" class="absolute inset-0 flex flex-col items-center justify-center bg-black/65 backdrop-blur-[2px] text-white gap-3 p-4 text-center">
-          <button type="button" onclick="$('ycMediaInput').click()" class="w-13 h-13 w-14 h-14 rounded-2xl bg-gradient-to-br from-[#ff6a33] to-[#e64a19] hover:scale-105 transition flex items-center justify-center text-xl shadow-lg shadow-orange-600/35 cursor-pointer">
+          <button type="button" onclick="$('ycMediaInput').click()" class="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#ff6a33] to-[#e64a19] hover:scale-105 transition flex items-center justify-center text-xl shadow-lg shadow-orange-600/35 cursor-pointer">
             <i class="fa-solid fa-plus"></i>
           </button>
           <div>
@@ -802,7 +802,6 @@
     const blurCtx = blurCanvas.getContext('2d', { willReadFrequently: true });
     let rafId = null, lastTick = 0;
     let lastActiveClipId = null, lastClipSeekAt = 0, lastScrollSyncAt = 0;
-    let activeExportRec = null;
 
     // Hidden DOM Media Pool so Chrome/Android NEVER suspends hardware video decoders on 20s+ videos
     const mediaPool = document.createElement('div');
@@ -867,10 +866,10 @@
       const now = ac.currentTime;
       if (state.audioEq === 'bass') { eq.type = 'lowshelf'; eq.frequency.setValueAtTime(120, now); eq.gain.setValueAtTime(6, now); }
       else if (state.audioEq === 'vocal') { eq.type = 'peaking'; eq.frequency.setValueAtTime(2200, now); eq.Q.setValueAtTime(1.1, now); eq.gain.setValueAtTime(5, now); }
-      else if (state.audioEq === 'bright') { eq.type = 'highshelf'; eq.frequency.setValueAtTime(6000, now); eq.gain.setValueAtTime(6, now); }
+      else if (state.audioEq === 'bright' || state.audioEq === 'treble') { eq.type = 'highshelf'; eq.frequency.setValueAtTime(6000, now); eq.gain.setValueAtTime(6, now); }
       else { eq.type = 'peaking'; eq.gain.setValueAtTime(0, now); }
-      speakerGain.gain.setValueAtTime((isExporting || state.mutedGlobal) ? 0 : 1, now);
-      exportGain.gain.setValueAtTime((isExporting && !state.mutedGlobal) ? 1 : 0, now);
+      speakerGain.gain.setValueAtTime(isExporting ? 0 : 1, now);
+      exportGain.gain.setValueAtTime(isExporting ? 1 : 0, now);
     }
 
     if (!CanvasRenderingContext2D.prototype.roundRect) {
@@ -953,7 +952,7 @@
       finally { revBuildingCount--; }
     }
 
-    function applyCanvasSize() { canvas.width = Math.max(2, Math.round(VW * RS)); canvas.height = Math.max(2, Math.round(VH * RS)); }
+    function applyCanvasSize() { canvas.width = Math.max(2, Math.round((VW * RS) / 2) * 2); canvas.height = Math.max(2, Math.round((VH * RS) / 2) * 2); }
     function setRenderScale(k) { RS = k; applyCanvasSize(); }
     function fitStage() {
       const main = $('ycMain'), wrap = $('ycStageWrap'); if (!main || !wrap) return;
@@ -1087,7 +1086,7 @@
           mutedGlobal: state.mutedGlobal, spectrumBars: state.spectrumBars, fxBlocks: state.fxBlocks, flagMarkers: state.flagMarkers,
           beatMarkers: state.beatMarkers, clips: clipsMeta, audioClips: audioMeta, overlays: ovMeta
         });
-        localStorage.setItem('yugacut_draft_v1', JSON.stringify({ savedAt, ratio: state.ratio, clipCount: clipsMeta.length, audioCount: audioMeta.length, overlayCount: ovMeta.length }));
+        try { localStorage.setItem('yugacut_draft_v1', JSON.stringify({ savedAt, ratio: state.ratio, clipCount: clipsMeta.length, audioCount: audioMeta.length, overlayCount: ovMeta.length })); } catch (e) {}
         idbPruneMedia(keep).catch(() => {});
       } catch (e) {}
       _saving = false;
@@ -1181,7 +1180,7 @@
             cachedKeys.add(ov.mediaKey);
             const url = URL.createObjectURL(blob); ov.srcUrl = url; ov.file = blob;
             if (ov.isVideo) {
-              const v = document.createElement('video'); v.src = url; v.muted = true; v.playsInline = true; v.loop = true; ov.vidEl = v;
+              const v = document.createElement('video'); v.src = url; v.muted = true; v.playsInline = true; v.loop = true; mountMediaEl(v); ov.vidEl = v;
               await new Promise(r => { v.onloadedmetadata = r; v.onerror = r; setTimeout(r, 2000); });
             } else {
               const img = new Image(); img.src = url; ov.imgEl = img; await new Promise(r => { img.onload = r; img.onerror = r; setTimeout(r, 2000); });
@@ -1239,10 +1238,14 @@
     }
     function refreshProBadge() {
       const b = $('ycHomeProBadge');
-      if (b && localStorage.getItem('yugacut_pro_unlocked') === '1') b.innerHTML = '<i class="fa-solid fa-crown text-[9px]"></i> <span>Pro Active</span>';
+      let unlocked = false;
+      try { unlocked = localStorage.getItem('yugacut_pro_unlocked') === '1'; } catch (e) {}
+      if (b && unlocked) b.innerHTML = '<i class="fa-solid fa-crown text-[9px]"></i> <span>Pro Active</span>';
     }
     function openProModal() {
-      const btn = $('ycProUnlockBtn'), isPro = localStorage.getItem('yugacut_pro_unlocked') === '1';
+      let isPro = false;
+      try { isPro = localStorage.getItem('yugacut_pro_unlocked') === '1'; } catch (e) {}
+      const btn = $('ycProUnlockBtn');
       if (btn) btn.textContent = isPro ? 'Pro Active ✓ (All Features Unlocked)' : 'Unlock Pro Free (Launch Offer)';
       $('ycProModal').classList.remove('hidden');
     }
@@ -1839,7 +1842,7 @@
           <div class="flex gap-1.5 overflow-x-auto yc-scroll text-[10px]"><span class="font-bold text-gray-500 self-center mr-1">Particles:</span>${['none', 'rain', 'snow', 'sparkle', 'hearts'].map(p => `<button type="button" onclick="setParticles('${p}')" class="px-2.5 py-1 rounded-lg border capitalize flex-shrink-0 cursor-pointer ${state.particles === p ? 'border-[#ff5722] bg-orange-50 text-[#ff5722] font-extrabold' : 'border-gray-200 bg-white'}">${p}</button>`).join('')}</div>`;
       } else if (toolId === 'templates') {
         title.textContent = '1-Tap Cinema Templates & Auto Reel';
-        body.innerHTML = `<div class="flex gap-2 overflow-x-auto yc-scroll py-1"><button type="button" onclick="runAutoReelMaker()" class="w-18 min-w-[70px] flex-shrink-0 rounded-xl overflow-hidden border-2 border-[#ff5722] bg-orange-50 shadow-sm cursor-pointer"><div class="h-9 bg-gradient-to-tr from-[#ff5722] to-amber-400 flex items-center justify-center text-white text-xs font-black"><i class="fa-solid fa-wand-sparkles"></i></div><div class="text-[9px] font-extrabold text-[#ff5722] py-1 truncate px-1">Auto Reel</div></button>` + STYLE_TEMPLATES.map(t => `<button type="button" onclick="applyStyleTemplate('${t.id}')" class="w-18 min-w-[70px] flex-shrink-0 rounded-xl overflow-hidden border border-gray-200 bg-white shadow-sm cursor-pointer"><div style="background:${t.col}" class="h-9 flex items-center justify-center text-white text-xs font-black"><i class="fa-solid fa-clapperboard"></i></div><div class="text-[9px] font-bold text-gray-800 py-1 truncate px-1">${t.name}</div></button>`).join('') + `</div>`;
+        body.innerHTML = `<div class="flex gap-2 overflow-x-auto yc-scroll py-1"><button type="button" onclick="runAutoReelMaker()" class="w-[72px] min-w-[70px] flex-shrink-0 rounded-xl overflow-hidden border-2 border-[#ff5722] bg-orange-50 shadow-sm cursor-pointer"><div class="h-9 bg-gradient-to-tr from-[#ff5722] to-amber-400 flex items-center justify-center text-white text-xs font-black"><i class="fa-solid fa-wand-sparkles"></i></div><div class="text-[9px] font-extrabold text-[#ff5722] py-1 truncate px-1">Auto Reel</div></button>` + STYLE_TEMPLATES.map(t => `<button type="button" onclick="applyStyleTemplate('${t.id}')" class="w-[72px] min-w-[70px] flex-shrink-0 rounded-xl overflow-hidden border border-gray-200 bg-white shadow-sm cursor-pointer"><div style="background:${t.col}" class="h-9 flex items-center justify-center text-white text-xs font-black"><i class="fa-solid fa-clapperboard"></i></div><div class="text-[9px] font-bold text-gray-800 py-1 truncate px-1">${t.name}</div></button>`).join('') + `</div>`;
       } else if (toolId === 'layout') {
         title.textContent = 'Dual-Sync Split-Screen Collage';
         body.innerHTML = `<div class="flex gap-2">${[['single', 'Single Clip'], ['side2', '2-Side Split'], ['top2', '2-Stack Top/Bot']].map(([id, lbl]) => `<button type="button" onclick="setSplitLayout('${id}')" class="flex-1 py-2 rounded-xl border text-xs font-bold cursor-pointer ${state.splitLayout === id ? 'border-[#ff5722] bg-orange-50 text-[#ff5722]' : 'border-gray-200 bg-white'}">${lbl}</button>`).join('')}</div><p class="text-[10.5px] text-gray-500">Plays your first two clips simultaneously in sync! Needs 2+ clips in the timeline.</p>`;
@@ -2558,13 +2561,7 @@
         }
       }
 
-      // Auto-pause MediaRecorder only during rare decoder buffering so exported video never has choppy frozen gaps
-      if (state.isExporting && activeExportRec) {
-        try {
-          if (buffering && activeExportRec.state === 'recording') activeExportRec.pause();
-          else if (!buffering && activeExportRec.state === 'paused') activeExportRec.resume();
-        } catch (e) {}
-      }
+      // Keep MediaRecorder running continuously during export so WebAudio scheduled tracks stay in sync
 
       state.overlays.forEach(o => {
         if (!o.vidEl) return;
@@ -3227,7 +3224,7 @@
     function setAudioVoiceFx(fx) { const ac = state.audioClips.find(a => a.id === state.selectedAudioId); if (ac) { saveSnapshot(); ac.voiceFx = fx; openTool('audioVoiceFx'); showToast('Voice FX: ' + fx); autoSaveDraft(); } }
     function setAudioEq(eq) {
       const ac = state.audioClips.find(a => a.id === state.selectedAudioId);
-      if (ac) { saveSnapshot(); ac.eq = eq; state.audioEq = eq === 'voice' ? 'vocal' : eq === 'bright' ? 'treble' : eq === 'bass' ? 'bass' : 'flat'; openTool('audioEq'); showToast('EQ: ' + eq + ' (applied on export)'); autoSaveDraft(); }
+      if (ac) { saveSnapshot(); ac.eq = eq; state.audioEq = eq === 'voice' ? 'vocal' : eq === 'bright' ? 'bright' : eq === 'bass' ? 'bass' : 'flat'; applyStudioAudioMode(state.isExporting); openTool('audioEq'); showToast('EQ: ' + eq + ' (applied on export)'); autoSaveDraft(); }
     }
     function updateSelectedAudioSpeed(v) { const ac = state.audioClips.find(a => a.id === state.selectedAudioId); if (ac) { ac.speed = parseFloat(v); const lbl = $('ycAudSpVal'); if (lbl) lbl.textContent = ac.speed.toFixed(1) + 'x'; recomputeDuration(); renderTimeline(); autoSaveDraft(); } }
     function splitSelectedAudioAtPlayhead() {
@@ -3280,7 +3277,7 @@
 
       const prevRS = RS, resVal = parseInt($('ycExportRes').value, 10) || 720, fps = parseInt($('ycExportFps').value, 10) || 30;
       const qual = ($('ycExportQuality') && $('ycExportQuality').value) || 'balanced';
-      let wake = null, rec = null, timer = null;
+      let wake = null, rec = null, timer = null, vidStream = null;
       const scheduledAudio = [];
 
       try { wake = navigator.wakeLock ? await navigator.wakeLock.request('screen') : null; } catch (e) {}
@@ -3290,7 +3287,7 @@
         setRenderScale(targetScale);
         drawFrame();
 
-        const vidStream = canvas.captureStream(fps);
+        vidStream = canvas.captureStream(fps);
         const tracks = [...vidStream.getVideoTracks()];
         const hasVidAudio = !state.mutedGlobal && state.clips.some(c => c.type === 'video' && (c.volume ?? 1) > 0);
         const hasAudioClips = state.audioClips.length > 0;
@@ -3387,8 +3384,10 @@
 
         for (const c of state.clips) { if (c.reverse && c.type === 'video') { status.textContent = 'Preparing reverse clips...'; await ensureReverse(c); } }
         status.textContent = 'Pre-buffering video...';
+        const seenMediaEls = new Set();
         for (const c of state.clips) {
-          if (c.type === 'video' && c.mediaEl) {
+          if (c.type === 'video' && c.mediaEl && !seenMediaEls.has(c.mediaEl)) {
+            seenMediaEls.add(c.mediaEl);
             mountMediaEl(c.mediaEl);
             c.mediaEl.pause();
             try { c.mediaEl.currentTime = c.trimStart; } catch (e) {}
@@ -3403,16 +3402,23 @@
         }
         if (exportAbort) throw new Error('aborted');
 
-        // Fast, real-time encoder bitrates & hardware-friendly codec priority (H.264 / VP8 BEFORE slow software VP9!)
+        // Fast, real-time encoder bitrates & hardware-friendly codec priority (audio+video vs video-only)
         const baseBps = resVal >= 1080 ? 5500000 : resVal <= 480 ? 1800000 : 3500000;
         const bps = Math.min(8000000, Math.round(baseBps * (qual === 'high' ? 1.3 : qual === 'compact' ? 0.65 : 1) * (fps >= 60 ? 1.2 : 1)));
         const combined = new MediaStream(tracks);
-        const candidates = [
+        const hasAudioTrack = tracks.some(t => t.kind === 'audio');
+        const candidates = hasAudioTrack ? [
           'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
           'video/mp4;codecs=avc1,mp4a',
           'video/webm;codecs=vp8,opus',
-          'video/webm;codecs=vp8',
           'video/webm;codecs=vp9,opus',
+          'video/webm',
+          'video/mp4'
+        ] : [
+          'video/mp4;codecs=avc1.42E01E',
+          'video/mp4;codecs=avc1',
+          'video/webm;codecs=vp8',
+          'video/webm;codecs=vp9',
           'video/webm',
           'video/mp4'
         ];
@@ -3420,7 +3426,6 @@
         const chunks = [];
         try { rec = mime ? new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: bps }) : new MediaRecorder(combined); }
         catch (e) { rec = new MediaRecorder(combined); }
-        activeExportRec = rec;
 
         let recErr = null;
         rec.ondataavailable = e => { if (e.data && e.data.size > 0) chunks.push(e.data); };
@@ -3441,7 +3446,7 @@
         }
 
         state.playhead = 0; drawFrame();
-        rec.start(1000); // 1-second chunks = far fewer GC stutters on long 20s-300s exports!
+        try { rec.start(1000); } catch (e) { rec.start(); }
         startPlayback();
         status.textContent = `Exporting 0% (0:00 / ${fmtTime(state.totalDuration)})`;
         await new Promise(res => {
@@ -3451,10 +3456,10 @@
             if (!state.isPlaying || exportAbort) { clearInterval(timer); timer = null; res(); }
           }, 200);
         });
-        drawFrame(); await sleep(300);
+        drawFrame(); await sleep(250);
         if (rec.state === 'paused') { try { rec.resume(); } catch (e) {} }
         if (rec.state !== 'inactive') rec.stop();
-        await donePromise;
+        await Promise.race([donePromise, sleep(4000)]);
         if (recErr) throw recErr;
         if (exportAbort) throw new Error('aborted');
 
@@ -3473,10 +3478,10 @@
       } catch (e) {
         if (!exportAbort) { status.textContent = 'Export failed. Try 720p/480p or 30fps.'; showToast('Export failed — try 720p 30fps.'); }
       } finally {
-        activeExportRec = null;
         if (timer) clearInterval(timer);
         scheduledAudio.forEach(it => { try { it.src.stop(); it.src.disconnect(); } catch (e) {} });
         try { if (rec && rec.state !== 'inactive') rec.stop(); } catch (e) {}
+        if (vidStream) { try { vidStream.getTracks().forEach(t => t.stop()); } catch (e) {} }
         pausePlayback(); state.isExporting = false;
         applyStudioAudioMode(false);
         if (wake) wake.release().catch(() => {});
@@ -3584,11 +3589,6 @@
     }
     function mountLiveSlots(cfg) {
       if (!cfg || typeof cfg !== "object") return;
-      if (SITE_ID === "fixrservice_root" && cfg.apk && cfg.apk.enabled && safeUrl(cfg.apk.url)) {
-        document.querySelectorAll('a[href*="177MmCe5P1Y9Rw7j0ET79llsbGSdwOAvz"], a[data-yuga-apk]').forEach(a => {
-          a.href = safeUrl(cfg.apk.url);
-        });
-      }
       let host = document.getElementById("yugaLiveSyncHost");
       if (!host) {
         host = document.createElement("div");
