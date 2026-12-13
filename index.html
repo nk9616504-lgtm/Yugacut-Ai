@@ -801,6 +801,77 @@
     const blurCanvas = document.createElement('canvas');
     const blurCtx = blurCanvas.getContext('2d', { willReadFrequently: true });
     let rafId = null, lastTick = 0;
+    let lastActiveClipId = null, lastClipSeekAt = 0, lastScrollSyncAt = 0;
+    let activeExportRec = null;
+
+    // Hidden DOM Media Pool so Chrome/Android NEVER suspends hardware video decoders on 20s+ videos
+    const mediaPool = document.createElement('div');
+    mediaPool.id = 'ycMediaPool';
+    mediaPool.style.cssText = 'position:fixed;left:-9999px;top:0;width:4px;height:4px;opacity:0.001;pointer-events:none;overflow:hidden;';
+    document.body.appendChild(mediaPool);
+    function mountMediaEl(el) {
+      if (!el || el.tagName !== 'VIDEO') return;
+      el.setAttribute('playsinline', '');
+      el.setAttribute('webkit-playsinline', '');
+      el.playsInline = true;
+      if (el.parentNode !== mediaPool) mediaPool.appendChild(el);
+    }
+
+    // Persistent Zero-OOM WebAudio Graph (routes <video> audio live without loading 200MB MP4s into RAM!)
+    let studioAudio = null;
+    const mediaSourceMap = new WeakMap();
+    function getStudioAudioGraph() {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!studioAudio) {
+        const ac = new AC();
+        const masterIn = ac.createGain();
+        const eq = ac.createBiquadFilter();
+        eq.type = 'peaking'; eq.gain.value = 0;
+        const speakerGain = ac.createGain();
+        speakerGain.gain.value = 1;
+        const exportGain = ac.createGain();
+        exportGain.gain.value = 0;
+        const exportDest = ac.createMediaStreamDestination();
+        masterIn.connect(eq);
+        eq.connect(speakerGain);
+        speakerGain.connect(ac.destination);
+        eq.connect(exportGain);
+        exportGain.connect(exportDest);
+        studioAudio = { ac, masterIn, eq, speakerGain, exportGain, exportDest };
+      }
+      if (studioAudio.ac.state === 'suspended') studioAudio.ac.resume().catch(() => {});
+      return studioAudio;
+    }
+    function ensureMediaAudioRoute(videoEl) {
+      if (!videoEl || videoEl.tagName !== 'VIDEO') return null;
+      const g = getStudioAudioGraph();
+      if (!g) return null;
+      let rec = mediaSourceMap.get(videoEl);
+      if (!rec) {
+        try {
+          const src = g.ac.createMediaElementSource(videoEl);
+          const gain = g.ac.createGain();
+          gain.gain.value = 1;
+          src.connect(gain);
+          gain.connect(g.masterIn);
+          rec = { src, gain };
+          mediaSourceMap.set(videoEl, rec);
+        } catch (e) { return null; }
+      }
+      return rec;
+    }
+    function applyStudioAudioMode(isExporting) {
+      if (!studioAudio) return;
+      const { ac, eq, speakerGain, exportGain } = studioAudio;
+      const now = ac.currentTime;
+      if (state.audioEq === 'bass') { eq.type = 'lowshelf'; eq.frequency.setValueAtTime(120, now); eq.gain.setValueAtTime(6, now); }
+      else if (state.audioEq === 'vocal') { eq.type = 'peaking'; eq.frequency.setValueAtTime(2200, now); eq.Q.setValueAtTime(1.1, now); eq.gain.setValueAtTime(5, now); }
+      else if (state.audioEq === 'bright') { eq.type = 'highshelf'; eq.frequency.setValueAtTime(6000, now); eq.gain.setValueAtTime(6, now); }
+      else { eq.type = 'peaking'; eq.gain.setValueAtTime(0, now); }
+      speakerGain.gain.setValueAtTime((isExporting || state.mutedGlobal) ? 0 : 1, now);
+      exportGain.gain.setValueAtTime((isExporting && !state.mutedGlobal) ? 1 : 0, now);
+    }
 
     if (!CanvasRenderingContext2D.prototype.roundRect) {
       CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
@@ -923,11 +994,16 @@
         tx.oncomplete = () => { db.close(); res(); }; tx.onerror = () => { db.close(); res(); };
       });
     }
+    const MAX_IDB_FILE_BYTES = 25 * 1024 * 1024; // Skip caching >25MB videos into IndexedDB to prevent browser freeze/OOM
     async function ensureCached(key, src) {
       if (!key || !src || cachedKeys.has(key)) return;
       try {
         let blob = src instanceof Blob ? src : null;
-        if (!blob && typeof src === 'string' && /^(blob:|data:)/.test(src)) blob = await (await fetch(src)).blob();
+        if (blob && blob.size > MAX_IDB_FILE_BYTES) { cachedKeys.add(key); return; }
+        if (!blob && typeof src === 'string' && /^(blob:|data:)/.test(src)) {
+          blob = await (await fetch(src)).blob();
+          if (blob.size > MAX_IDB_FILE_BYTES) { cachedKeys.add(key); return; }
+        }
         if (blob) { await idbPut('media', key, blob); cachedKeys.add(key); }
       } catch (e) {}
     }
@@ -975,9 +1051,9 @@
 
     // ==================== AUTO-SAVE DRAFT ====================
     let _autoSaveTimer = null, _saving = false;
-    function autoSaveDraft() { clearTimeout(_autoSaveTimer); _autoSaveTimer = setTimeout(doAutoSave, 500); }
+    function autoSaveDraft() { clearTimeout(_autoSaveTimer); _autoSaveTimer = setTimeout(doAutoSave, 2200); }
     async function doAutoSave() {
-      if (_saving || state.isExporting) return;
+      if (_saving || state.isExporting || state.isPlaying) return;
       if (!state.clips.length && !state.audioClips.length && !state.overlays.length) return;
       _saving = true;
       try {
@@ -1073,6 +1149,7 @@
           let mediaEl, thumbs = Array.isArray(cm.thumbs) ? cm.thumbs : [];
           if (cm.type === 'video') {
             mediaEl = document.createElement('video'); mediaEl.muted = true; mediaEl.playsInline = true; mediaEl.preload = 'auto'; mediaEl.src = url;
+            mountMediaEl(mediaEl);
             await new Promise(r => { mediaEl.addEventListener('loadeddata', r, { once: true }); mediaEl.addEventListener('error', r, { once: true }); setTimeout(r, 3500); });
             if (mediaEl.readyState >= 1) { mediaEl.currentTime = Math.max(0.01, cm.trimStart || 0); await new Promise(r => { mediaEl.addEventListener('seeked', r, { once: true }); setTimeout(r, 600); }); }
           } else {
@@ -1175,6 +1252,7 @@
     // ==================== NAVIGATION & DEMO GENERATOR ====================
     function resetProjectState() {
       try { pausePlayback(); } catch (e) {}
+      state.clips.forEach(c => { if (c.type === 'video' && c.mediaEl && c.mediaEl.parentNode === mediaPool) { try { c.mediaEl.pause(); mediaPool.removeChild(c.mediaEl); } catch (e) {} } });
       state.clips = []; state.audioClips = []; state.overlays = []; state.fxBlocks = []; state.flagMarkers = []; state.beatMarkers = [];
       state.selectedClipId = state.selectedAudioId = state.selectedOverlayId = state.selectedTransitionIdx = null;
       state.playhead = 0; state.totalDuration = 0; state.history = []; state.redoStack = [];
@@ -1270,13 +1348,14 @@
         if (isVideo) {
           const video = document.createElement('video');
           video.src = url; video.playsInline = true; video.muted = true; video.preload = 'auto';
-          const ok = await new Promise(res => { video.onloadedmetadata = () => res(true); video.onerror = () => res(false); setTimeout(() => res(false), 12000); });
-          if (!ok) { showToast('Cannot read: ' + file.name); URL.revokeObjectURL(url); continue; }
+          mountMediaEl(video);
+          const ok = await new Promise(res => { video.onloadeddata = () => res(true); video.onloadedmetadata = () => { if (video.readyState >= 2) res(true); }; video.onerror = () => res(false); setTimeout(() => res(video.readyState >= 1), 12000); });
+          if (!ok) { showToast('Cannot read: ' + file.name); if (video.parentNode === mediaPool) mediaPool.removeChild(video); URL.revokeObjectURL(url); continue; }
           const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : 5;
           const clip = makeClip({ type: 'video', name: file.name, url, file, mediaEl: video, duration: dur, trimStart: 0, trimEnd: dur });
           state.clips.push(clip); added++;
           recomputeDuration(); renderTimeline(); drawFrame();
-          extractVideoFilmstrip(clip, url);
+          setTimeout(() => extractVideoFilmstrip(clip, url), 300);
         } else {
           const img = new Image(); img.src = url;
           const ok = await new Promise(res => { img.onload = () => res(true); img.onerror = () => res(false); });
@@ -1295,19 +1374,27 @@
     async function extractVideoFilmstrip(clip, url) {
       const probe = document.createElement('video');
       try {
-        probe.src = url; probe.muted = true; probe.playsInline = true; probe.preload = 'auto';
-        await new Promise(r => { probe.onloadeddata = r; probe.onerror = r; setTimeout(r, 6000); });
-        const c = document.createElement('canvas'); c.width = 72; c.height = 72;
-        const g = c.getContext('2d'), count = Math.min(10, Math.max(4, Math.ceil(clip.duration / 3))), thumbs = [];
-        const vw = probe.videoWidth || 72, vh = probe.videoHeight || 72, sc = Math.max(72 / vw, 72 / vh);
+        probe.src = url; probe.muted = true; probe.playsInline = true; probe.preload = 'metadata';
+        await new Promise(r => { probe.onloadeddata = r; probe.onerror = r; setTimeout(r, 5000); });
+        if (!probe.videoWidth) return;
+        const c = document.createElement('canvas'); c.width = 56; c.height = 56;
+        const g = c.getContext('2d'), count = Math.min(14, Math.max(4, Math.ceil(clip.duration / 6))), thumbs = [];
+        const vw = probe.videoWidth || 56, vh = probe.videoHeight || 56, sc = Math.max(56 / vw, 56 / vh);
         for (let i = 0; i < count; i++) {
-          probe.currentTime = Math.min(clip.duration - 0.05, (i / count) * clip.duration + 0.05);
-          await new Promise(r => { const onSeek = () => { probe.removeEventListener('seeked', onSeek); r(); }; probe.addEventListener('seeked', onSeek); setTimeout(r, 400); });
-          g.drawImage(probe, (72 - vw * sc) / 2, (72 - vh * sc) / 2, vw * sc, vh * sc);
-          thumbs.push(c.toDataURL('image/jpeg', 0.6));
+          // Yield while playing or exporting so we NEVER steal hardware decoder slots!
+          while (state.isPlaying || state.isExporting) await sleep(350);
+          if (!state.clips.includes(clip)) return;
+          probe.currentTime = Math.min(Math.max(0.05, clip.duration - 0.1), (i / count) * clip.duration + 0.05);
+          await new Promise(r => { const onSeek = () => { probe.removeEventListener('seeked', onSeek); r(); }; probe.addEventListener('seeked', onSeek); setTimeout(r, 450); });
+          g.drawImage(probe, (56 - vw * sc) / 2, (56 - vh * sc) / 2, vw * sc, vh * sc);
+          thumbs.push(c.toDataURL('image/jpeg', 0.52));
+          await sleep(35);
         }
-        clip.thumbs = thumbs; renderTimeline(); autoSaveDraft();
-      } catch (e) {} finally { probe.src = ''; }
+        clip.thumbs = thumbs;
+        if (!state.isPlaying && !state.isExporting) renderTimeline();
+      } catch (e) {} finally {
+        try { probe.pause(); probe.removeAttribute('src'); probe.load(); } catch (e) {}
+      }
     }
 
     // ==================== TIMELINE ====================
@@ -1330,7 +1417,7 @@
       $('ycTotalTime').textContent = fmtTime(total);
       $('ycCurrentTime').textContent = fmtTime(state.playhead);
     }
-    function zoomTimeline(delta) { state.pxPerSec = Math.max(16, Math.min(100, state.pxPerSec + delta)); renderTimeline(); syncScrollToPlayhead(); }
+    function zoomTimeline(delta) { state.pxPerSec = Math.max(4, Math.min(160, state.pxPerSec + delta)); renderTimeline(); syncScrollToPlayhead(); }
     function syncScrollToPlayhead() {
       const vp = $('ycTimelineViewport'); if (!vp) return;
       state.suppressScrollSync = true; vp.scrollLeft = state.playhead * state.pxPerSec;
@@ -1343,6 +1430,27 @@
       state.playhead = sec; $('ycCurrentTime').textContent = fmtTime(sec);
       seekVideoElements(sec); drawFrame();
     }
+    // Queued frame-accurate seek: scrubbing across long 1-10 min videos ALWAYS lands on the exact target frame!
+    function queueVideoSeek(v, target) {
+      if (!v) return;
+      if (v.seeking) {
+        v._pendingSeek = target;
+        return;
+      }
+      if (Math.abs(v.currentTime - target) <= 0.03) return;
+      v._pendingSeek = null;
+      v.onseeked = () => {
+        drawFrame();
+        if (v._pendingSeek != null && !state.isPlaying) {
+          const nextT = v._pendingSeek;
+          v._pendingSeek = null;
+          if (Math.abs(v.currentTime - nextT) > 0.03) {
+            try { v.currentTime = nextT; } catch (e) {}
+          }
+        }
+      };
+      try { v.currentTime = target; } catch (e) {}
+    }
     function seekVideoElements(sec) {
       if (state.splitLayout !== 'single' && state.clips.length >= 2) {
         [state.clips[0], state.clips[1]].forEach(c => {
@@ -1350,14 +1458,14 @@
           const v = c.mediaEl, dur = getClipEffectiveDur(c), local = Math.min(dur, sec);
           const off = c.reverse ? (dur - local) : local;
           const target = Math.max(c.trimStart, Math.min(c.trimEnd, c.trimStart + off * (c.speed || 1)));
-          if (!v.seeking && Math.abs(v.currentTime - target) > 0.04) { v.currentTime = target; v.onseeked = () => drawFrame(); }
+          queueVideoSeek(v, target);
         });
       } else {
         const info = getClipAtTime(sec);
         if (info && info.clip.type === 'video') {
           const v = info.clip.mediaEl, c = info.clip, off = c.reverse ? (info.clipDur - info.localOffset) : info.localOffset;
           const target = Math.max(c.trimStart, Math.min(c.trimEnd, c.trimStart + off * (c.speed || 1)));
-          if (!v.seeking && Math.abs(v.currentTime - target) > 0.04) { v.currentTime = target; v.onseeked = () => drawFrame(); }
+          queueVideoSeek(v, target);
         }
       }
       // Also seek active PIP video overlays during scrub
@@ -1366,10 +1474,7 @@
         if (sec >= o.startAt && sec <= o.startAt + o.duration) {
           const vdur = isFinite(o.vidEl.duration) && o.vidEl.duration > 0 ? o.vidEl.duration : 10;
           const target = (sec - o.startAt) % vdur;
-          if (!o.vidEl.seeking && Math.abs(o.vidEl.currentTime - target) > 0.06) {
-            o.vidEl.currentTime = target;
-            o.vidEl.onseeked = () => drawFrame();
-          }
+          queueVideoSeek(o.vidEl, target);
         }
       });
     }
@@ -1402,7 +1507,8 @@
       const totalPx = Math.max(120, Math.ceil(state.totalDuration * state.pxPerSec)), wrapEl = $('ycTracksWrap');
       if (wrapEl) { wrapEl.style.paddingRight = Math.max(280, vpW) + 'px'; wrapEl.style.width = (40 + totalPx + Math.max(280, vpW)) + 'px'; }
 
-      let rulerHtml = ''; const stepSec = state.pxPerSec >= 48 ? 2 : 5;
+      let rulerHtml = '';
+      const stepSec = state.pxPerSec >= 80 ? 1 : state.pxPerSec >= 40 ? 2 : state.pxPerSec >= 18 ? 5 : state.pxPerSec >= 9 ? 10 : 30;
       for (let t = 0; t <= Math.ceil(state.totalDuration) + stepSec; t += stepSec) {
         rulerHtml += `<span style="position:absolute;left:${t * state.pxPerSec}px;">${fmtTime(t).slice(0, -2)}</span>`;
       }
@@ -1898,6 +2004,8 @@
       if (localOffset <= 0.15 || localOffset >= effDur - 0.15) { showToast('Move playhead inside clip to split.'); return; }
       saveSnapshot();
       const sp = clip.speed || 1; let second;
+      const frac = Math.max(0.05, Math.min(0.95, localOffset / effDur));
+      const origThumbs = Array.isArray(clip.thumbs) ? clip.thumbs.slice() : [];
       if (clip.reverse) {
         const cut = clip.trimEnd - localOffset * sp;
         second = cloneClip(clip, { id: uid('clip'), trimEnd: cut, transitionAfter: clip.transitionAfter }); clip.trimStart = cut;
@@ -1905,9 +2013,16 @@
         const cut = clip.trimStart + localOffset * sp;
         second = cloneClip(clip, { id: uid('clip'), trimStart: cut, transitionAfter: clip.transitionAfter }); clip.trimEnd = cut;
       }
+      // Slice filmstrip thumbnails proportionally so BOTH split parts show their own accurate video frames!
+      if (origThumbs.length >= 2) {
+        const splitIdx = Math.max(1, Math.min(origThumbs.length - 1, Math.round(origThumbs.length * frac)));
+        clip.thumbs = origThumbs.slice(0, splitIdx);
+        second.thumbs = origThumbs.slice(splitIdx);
+      }
       clip.transitionAfter = 'none'; state.clips.splice(idx + 1, 0, second);
       if (clip.reverse) { ensureReverse(clip); ensureReverse(second); }
-      recomputeDuration(); renderTimeline(); drawFrame(); showToast('Clip Split ✓');
+      lastActiveClipId = null;
+      recomputeDuration(); renderTimeline(); drawFrame(); showToast('Clip Split ✓ (Select any part to Delete or Edit)');
     }
     function applyClipFilter(id) { const c = getActiveClip(); if (c) { saveSnapshot(); c.filter = id; openTool('filter'); drawFrame(); } }
     function resetClipAdjust() {
@@ -2060,9 +2175,9 @@
       if (!files || !files.length) return;
       const file = files[0], url = URL.createObjectURL(file), isVid = file.type.startsWith('video/');
       let imgEl = null, vidEl = null;
-      if (isVid) { vidEl = document.createElement('video'); vidEl.src = url; vidEl.muted = true; vidEl.playsInline = true; vidEl.loop = true; vidEl.preload = 'auto'; await new Promise(r => { vidEl.onloadedmetadata = r; vidEl.onerror = r; setTimeout(r, 8000); }); }
+      if (isVid) { vidEl = document.createElement('video'); vidEl.src = url; vidEl.muted = true; vidEl.playsInline = true; vidEl.loop = true; vidEl.preload = 'auto'; mountMediaEl(vidEl); await new Promise(r => { vidEl.onloadedmetadata = r; vidEl.onerror = r; setTimeout(r, 8000); }); }
       else { imgEl = new Image(); imgEl.src = url; await new Promise(r => { imgEl.onload = r; imgEl.onerror = r; }); }
-      pushOverlay({ id: uid('ov'), kind: 'pip', text: 'PIP: ' + file.name, imgEl, vidEl, isVideo: isVid, srcUrl: url, file, chroma: '', chromaThresh: 75, x: VW * 0.72, y: VH * 0.28, size: 170, rotate: 0, opacity: 1, startAt: state.playhead, duration: isVid && isFinite(vidEl.duration) ? Math.min(30, vidEl.duration) : 5 }, 'pip');
+      pushOverlay({ id: uid('ov'), kind: 'pip', text: 'PIP: ' + file.name, imgEl, vidEl, isVideo: isVid, srcUrl: url, file, chroma: '', chromaThresh: 75, x: VW * 0.72, y: VH * 0.28, size: 170, rotate: 0, opacity: 1, startAt: state.playhead, duration: isVid && isFinite(vidEl.duration) && vidEl.duration > 0 ? vidEl.duration : 5 }, 'pip');
       $('ycPipInput').value = '';
     }
     function togglePipChroma(col) { const ov = state.overlays.find(o => o.id === state.selectedOverlayId); if (ov) { saveSnapshot(); ov.chroma = ov.chroma === col ? '' : col; openTool('pip'); drawFrame(); } }
@@ -2247,13 +2362,49 @@
       seekVideoElements(state.playhead); drawFrame();
     }
     function togglePlay() { if (state.totalDuration <= 0) { showToast('Add a clip or tap Load Demo Clip.'); return; } if (revBuildingCount > 0 && !state.isPlaying) { showToast('Reverse is still being prepared...'); return; } if (state.isPlaying) pausePlayback(); else startPlayback(); }
+    function safePlayVideo(v) {
+      if (!v) return;
+      const p = v.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(err => {
+          // If browser autoplay policy blocks unmuted playback on mobile/iframe, retry muted so video ALWAYS plays!
+          if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+            v.muted = true;
+            v.play().catch(() => {});
+          }
+        });
+      }
+    }
     function startPlayback() {
       if (state.playhead >= state.totalDuration) state.playhead = 0;
-      state.isPlaying = true; $('ycPlayBtn').innerHTML = '<i class="fa-solid fa-pause text-xs"></i>';
+      state.isPlaying = true;
+      lastActiveClipId = null;
+      lastClipSeekAt = performance.now();
+      if (studioAudio) {
+        if (studioAudio.ac.state === 'suspended') studioAudio.ac.resume().catch(() => {});
+        applyStudioAudioMode(state.isExporting);
+      }
+      // Start active video SYNCHRONOUSLY inside user's click/tap gesture so mobile Chrome/Safari NEVER block playback!
+      const info = getClipAtTime(state.playhead);
+      if (info && info.clip.type === 'video' && info.clip.mediaEl && !info.clip.reverse) {
+        const c = info.clip, v = c.mediaEl, sp = Math.max(0.25, Math.min(3.5, c.speed || 1));
+        mountMediaEl(v);
+        setVideoAudioState(c, v);
+        v.playbackRate = sp;
+        const target = Math.max(c.trimStart, Math.min(c.trimEnd - 0.01, c.trimStart + info.localOffset * sp));
+        if (!v.seeking && Math.abs(v.currentTime - target) > 0.15) {
+          try { v.currentTime = target; } catch (e) {}
+        }
+        lastActiveClipId = c.id;
+        safePlayVideo(v);
+      }
+      $('ycPlayBtn').innerHTML = '<i class="fa-solid fa-pause text-xs"></i>';
       lastTick = performance.now(); rafId = requestAnimationFrame(playbackLoop);
     }
     function pausePlayback() {
-      state.isPlaying = false; $('ycPlayBtn').innerHTML = '<i class="fa-solid fa-play text-xs ml-0.5"></i>';
+      state.isPlaying = false;
+      lastActiveClipId = null;
+      $('ycPlayBtn').innerHTML = '<i class="fa-solid fa-play text-xs ml-0.5"></i>';
       if (rafId) cancelAnimationFrame(rafId);
       state.clips.forEach(c => { if (c.type === 'video' && c.mediaEl) c.mediaEl.pause(); });
       state.audioClips.forEach(a => { if (a.audioEl) a.audioEl.pause(); });
@@ -2262,64 +2413,157 @@
     function isVoice(a) { return a.name.startsWith('Voiceover'); }
     function voiceFxRate(a) { const vf = VOICE_FX.find(x => x.id === (a.voiceFx || 'normal')); return vf ? vf.rate : 1; }
 
+    function setVideoAudioState(c, v) {
+      const routed = mediaSourceMap.get(v);
+      const vol = Math.min(1, Math.max(0, c.volume ?? 1));
+      if (routed) {
+        // Routed through persistent WebAudio graph: keep <video> unmuted so stream carries audio; GainNodes handle mute/export silence
+        v.muted = false;
+        v.volume = 1;
+        const gVal = (c.reverse && state.isExporting) ? 0 : (state.mutedGlobal ? 0 : vol);
+        routed.gain.gain.value = gVal;
+      } else {
+        v.muted = state.mutedGlobal || state.isExporting || (vol <= 0.001);
+        v.volume = vol;
+      }
+    }
+
     function playbackLoop(now) {
       if (!state.isPlaying) return;
-      const dt = Math.min(0.25, (now - lastTick) / 1000); lastTick = now; state.playhead += dt;
-      if (state.playhead >= state.totalDuration) {
-        if (state.loopPlayback && !state.isExporting && state.totalDuration > 0.2) {
-          state.playhead = 0;
-          seekVideoElements(0);
-        } else {
-          state.playhead = state.totalDuration; syncScrollToPlayhead(); drawFrame(); pausePlayback(); return;
-        }
-      }
+      const dt = Math.min(0.1, Math.max(0, (now - lastTick) / 1000));
+      lastTick = now;
+
+      let buffering = false;
+      let droveByVideo = false;
 
       if (state.splitLayout !== 'single' && state.clips.length >= 2) {
-        // Collage mode: sync BOTH clip[0] and clip[1] simultaneously!
+        state.playhead += dt;
         const activeIds = new Set([state.clips[0].id, state.clips[1].id]);
+        const activeMediaEls = new Set([state.clips[0].mediaEl, state.clips[1].mediaEl]);
         state.clips.forEach(c => {
           if (c.type !== 'video') return;
           const v = c.mediaEl;
+          mountMediaEl(v);
           if (activeIds.has(c.id)) {
             const dur = getClipEffectiveDur(c);
             if (state.playhead <= dur) {
-              v.muted = state.mutedGlobal || state.isExporting; v.volume = Math.min(1, c.volume ?? 1);
+              setVideoAudioState(c, v);
               v.playbackRate = Math.max(0.25, Math.min(3.5, c.speed || 1));
               const target = c.trimStart + state.playhead * (c.speed || 1);
-              if (!v.seeking && Math.abs(v.currentTime - target) > 0.35) v.currentTime = target;
-              if (v.paused) v.play().catch(() => {});
+              if (v.paused) {
+                if (!v.seeking && Math.abs(v.currentTime - target) > 0.25) v.currentTime = target;
+                v.play().catch(() => {});
+              } else if (!v.seeking && Math.abs(v.currentTime - target) > 1.2 && (now - lastClipSeekAt) > 1800) {
+                v.currentTime = target;
+                lastClipSeekAt = now;
+              }
             } else if (!v.paused) v.pause();
-          } else if (!v.paused) v.pause();
+          } else if (!activeMediaEls.has(v) && !v.paused) v.pause();
         });
       } else {
-        const info = getClipAtTime(state.playhead);
+        // VIDEO-DRIVEN MASTER CLOCK: Never fight the hardware video decoder with repeated seeks!
+        let info = getClipAtTime(state.playhead);
+        if (info && info.clip.type === 'video' && !info.clip.reverse && (!info.clip.speedRamp || info.clip.speedRamp === 'none')) {
+          const c = info.clip, v = c.mediaEl, sp = Math.max(0.25, Math.min(3.5, c.speed || 1));
+          mountMediaEl(v);
+          setVideoAudioState(c, v);
+          v.playbackRate = sp;
+          const clipStart = state.playhead - info.localOffset;
+          const target = Math.max(c.trimStart, Math.min(c.trimEnd - 0.01, c.trimStart + info.localOffset * sp));
+          const clipChanged = (lastActiveClipId !== c.id);
+
+          if (clipChanged) {
+            lastActiveClipId = c.id;
+            lastClipSeekAt = now;
+            if (!v.seeking && Math.abs(v.currentTime - target) > 0.15) {
+              try { v.currentTime = target; } catch (e) {}
+            }
+            if (v.paused) safePlayVideo(v);
+            buffering = v.seeking || v.readyState < 2;
+            droveByVideo = true;
+          } else if (v.seeking || v.readyState < 2) {
+            // Decoder is buffering: hold playhead steady instead of running ahead!
+            buffering = true;
+            droveByVideo = true;
+            if (v.paused) safePlayVideo(v);
+          } else if ((now - lastClipSeekAt) > 250 && (v.ended || v.currentTime >= c.trimEnd - 0.03)) {
+            state.playhead = clipStart + info.clipDur + 0.005;
+            lastActiveClipId = null;
+            droveByVideo = true;
+          } else if (!v.paused) {
+            // Master clock = exact video decoder position! Zero stutter, 100% lip sync!
+            const vidPlayhead = clipStart + Math.max(0, (v.currentTime - c.trimStart) / sp);
+            if ((now - lastClipSeekAt) < 250 && Math.abs(v.currentTime - target) > 0.5) {
+              buffering = true;
+            } else {
+              state.playhead = Math.max(state.playhead, Math.min(clipStart + info.clipDur, vidPlayhead));
+            }
+            droveByVideo = true;
+          } else {
+            // Video paused unexpectedly: kick play and advance gently
+            safePlayVideo(v);
+            state.playhead += dt;
+            droveByVideo = true;
+          }
+        }
+
+        if (!droveByVideo) {
+          state.playhead += dt;
+          if (info && info.clip.type !== 'video') lastActiveClipId = info.clip.id;
+        }
+
+        info = getClipAtTime(state.playhead);
+        const activeMediaEl = info && info.clip.mediaEl;
         const nextClip = info ? state.clips[info.idx + 1] : null;
         state.clips.forEach(c => {
           if (c.type !== 'video') return;
           const v = c.mediaEl;
           if (info && info.clip.id === c.id) {
-            v.muted = state.mutedGlobal || state.isExporting; v.volume = Math.min(1, c.volume ?? 1);
-            let rSp = c.speed || 1;
-            if (c.speedRamp === 'hero') rSp *= (info.localOffset > info.clipDur * 0.3 && info.localOffset < info.clipDur * 0.7 ? 0.5 : 1.5);
-            else if (c.speedRamp === 'montage') rSp *= (info.localOffset < info.clipDur * 0.4 ? 1.6 : 0.8);
-            else if (c.speedRamp === 'jump') rSp *= (Math.floor(info.localOffset * 2) % 2 === 0 ? 1.8 : 0.75);
-            v.playbackRate = Math.max(0.25, Math.min(3.5, rSp));
-            if (c.reverse) {
-              if (!v.paused) v.pause();
-              if (!revCache.has(revKey(c))) {
-                const revTarget = Math.max(c.trimStart, c.trimEnd - info.localOffset * (c.speed || 1));
-                if (!v.seeking && Math.abs(v.currentTime - revTarget) > 0.04) v.currentTime = revTarget;
+            if (c.reverse || (c.speedRamp && c.speedRamp !== 'none')) {
+              mountMediaEl(v);
+              setVideoAudioState(c, v);
+              let rSp = c.speed || 1;
+              if (c.speedRamp === 'hero') rSp *= (info.localOffset > info.clipDur * 0.3 && info.localOffset < info.clipDur * 0.7 ? 0.5 : 1.5);
+              else if (c.speedRamp === 'montage') rSp *= (info.localOffset < info.clipDur * 0.4 ? 1.6 : 0.8);
+              else if (c.speedRamp === 'jump') rSp *= (Math.floor(info.localOffset * 2) % 2 === 0 ? 1.8 : 0.75);
+              v.playbackRate = Math.max(0.25, Math.min(3.5, rSp));
+              if (c.reverse) {
+                if (!v.paused) v.pause();
+                if (!revCache.has(revKey(c))) {
+                  const revTarget = Math.max(c.trimStart, c.trimEnd - info.localOffset * (c.speed || 1));
+                  if (!v.seeking && Math.abs(v.currentTime - revTarget) > 0.06) v.currentTime = revTarget;
+                }
+              } else if (v.paused) {
+                v.play().catch(() => {});
               }
-            } else {
-              const target = c.trimStart + info.localOffset * (c.speed || 1);
-              if (!c.speedRamp || c.speedRamp === 'none') { if (!v.seeking && Math.abs(v.currentTime - target) > 0.35) v.currentTime = target; }
-              if (v.paused) v.play().catch(() => {});
             }
           } else {
-            if (!v.paused) v.pause();
-            if (nextClip && nextClip.id === c.id && nextClip.mediaEl !== (info && info.clip.mediaEl) && info.clipDur - info.localOffset < 0.8 && !v.seeking && Math.abs(v.currentTime - c.trimStart) > 0.1) v.currentTime = c.trimStart;
+            if (v !== activeMediaEl && !v.paused) v.pause();
+            if (nextClip && nextClip.id === c.id && nextClip.mediaEl !== activeMediaEl && info.clipDur - info.localOffset < 1.0 && !v.seeking && Math.abs(v.currentTime - c.trimStart) > 0.15) {
+              try { v.currentTime = c.trimStart; } catch (e) {}
+            }
           }
         });
+      }
+
+      if (state.playhead >= state.totalDuration) {
+        if (state.loopPlayback && !state.isExporting && state.totalDuration > 0.2) {
+          state.playhead = 0;
+          lastActiveClipId = null;
+          seekVideoElements(0);
+        } else {
+          state.playhead = state.totalDuration;
+          if (!state.isExporting) syncScrollToPlayhead();
+          drawFrame(); pausePlayback(); return;
+        }
+      }
+
+      // Auto-pause MediaRecorder only during rare decoder buffering so exported video never has choppy frozen gaps
+      if (state.isExporting && activeExportRec) {
+        try {
+          if (buffering && activeExportRec.state === 'recording') activeExportRec.pause();
+          else if (!buffering && activeExportRec.state === 'paused') activeExportRec.resume();
+        } catch (e) {}
       }
 
       state.overlays.forEach(o => {
@@ -2328,7 +2572,7 @@
           const vdur = isFinite(o.vidEl.duration) && o.vidEl.duration > 0 ? o.vidEl.duration : 10;
           const want = (state.playhead - o.startAt) % vdur;
           if (o.vidEl.paused) { o.vidEl.currentTime = want; o.vidEl.play().catch(() => {}); }
-          else if (Math.abs(o.vidEl.currentTime - want) > 0.45) o.vidEl.currentTime = want;
+          else if (!o.vidEl.seeking && Math.abs(o.vidEl.currentTime - want) > 0.9) o.vidEl.currentTime = want;
         } else if (!o.vidEl.paused) o.vidEl.pause();
       });
 
@@ -2347,11 +2591,17 @@
           if ('preservesPitch' in el) el.preservesPitch = (a.voiceFx || 'normal') === 'normal';
           const want = a.trimStart + elapsed * (a.speed || 1);
           if (el.paused) { el.currentTime = want; el.play().catch(() => {}); }
-          else if (Math.abs(el.currentTime - want) > 0.45) el.currentTime = want;
+          else if (Math.abs(el.currentTime - want) > 0.85) el.currentTime = want;
         } else if (!el.paused) el.pause();
       });
 
-      syncScrollToPlayhead(); drawFrame(); rafId = requestAnimationFrame(playbackLoop);
+      // Skip DOM scroll layout thrashing during export; throttle to ~25Hz during preview
+      if (!state.isExporting && (now - lastScrollSyncAt) >= 40) {
+        lastScrollSyncAt = now;
+        syncScrollToPlayhead();
+      }
+      drawFrame();
+      rafId = requestAnimationFrame(playbackLoop);
     }
 
     // ==================== RENDERER ====================
@@ -2368,12 +2618,21 @@
 
       ctx.save();
       const preset = FILTER_PRESETS.find(f => f.id === c.filter);
-      const adj = Object.assign({ b: 100, c: 100, s: 100, h: 0, w: 0, v: 0 }, c.adj || {});
-      let filt = (preset ? preset.css : '') + ` brightness(${adj.b}%) contrast(${adj.c}%) saturate(${adj.s}%)`;
-      if (adj.w) filt += ` sepia(${(adj.w / 100).toFixed(2)})`;
-      if (adj.h) filt += ` hue-rotate(${adj.h}deg)`;
-      if (extraBlurPx > 0) filt += ` blur(${extraBlurPx.toFixed(1)}px)`;
-      ctx.filter = filt.trim();
+      const adj = c.adj || { b: 100, c: 100, s: 100, h: 0, w: 0, v: 0 };
+      const bVal = adj.b ?? 100, cVal = adj.c ?? 100, sVal = adj.s ?? 100, wVal = adj.w ?? 0, hVal = adj.h ?? 0;
+      const needsFilter = Boolean((preset && preset.css) || bVal !== 100 || cVal !== 100 || sVal !== 100 || wVal !== 0 || hVal !== 0 || extraBlurPx > 0);
+      if (needsFilter) {
+        let filt = (preset && preset.css ? preset.css + ' ' : '');
+        if (bVal !== 100) filt += `brightness(${bVal}%) `;
+        if (cVal !== 100) filt += `contrast(${cVal}%) `;
+        if (sVal !== 100) filt += `saturate(${sVal}%) `;
+        if (wVal) filt += `sepia(${(wVal / 100).toFixed(2)}) `;
+        if (hVal) filt += `hue-rotate(${hVal}deg) `;
+        if (extraBlurPx > 0) filt += `blur(${extraBlurPx.toFixed(1)}px)`;
+        ctx.filter = filt.trim();
+      } else {
+        ctx.filter = 'none';
+      }
 
       let zoomFx = extraZoom || 1, tx = extraTx || 0, rotFx = 0, alpha = extraAlpha ?? 1;
       if (c.kenBurns) zoomFx *= 1 + (localOffset / Math.max(1, clipDur)) * 0.16;
@@ -2607,7 +2866,7 @@
           if (vw > 0 && vh > 0) {
             if (state.bgMode === 'blur') {
               const ow = 90, oh = Math.max(40, Math.round(90 * VH / VW));
-              offCanvas.width = ow; offCanvas.height = oh;
+              if (offCanvas.width !== ow || offCanvas.height !== oh) { offCanvas.width = ow; offCanvas.height = oh; }
               offCtx.save(); offCtx.filter = 'blur(5px) brightness(0.72)';
               const bs = Math.max(ow / vw, oh / vh); offCtx.drawImage(el, (ow - vw * bs) / 2, (oh - vh * bs) / 2, vw * bs, vh * bs); offCtx.restore();
               ctx.drawImage(offCanvas, 0, 0, VW, VH);
@@ -3016,135 +3275,187 @@
       if (typeof MediaRecorder === 'undefined' || !canvas.captureStream) { showToast('Export is not supported in this browser. Try Chrome.'); return; }
       if (!state.totalDuration || state.totalDuration <= 0) { showToast('Add a video, photo, or audio clip first!'); return; }
       const btn = $('ycStartExportBtn'), sBtn = $('ycShareExportBtn'), wrap = $('ycExportProgressWrap'), bar = $('ycExportBar'), status = $('ycExportStatus');
-      btn.disabled = true; sBtn.disabled = true; wrap.classList.remove('hidden'); bar.style.width = '0%'; status.textContent = 'Preparing audio mix...';
+      btn.disabled = true; sBtn.disabled = true; wrap.classList.remove('hidden'); bar.style.width = '0%'; status.textContent = 'Preparing smooth export...';
       exportAbort = false; state.isExporting = true; pausePlayback();
 
       const prevRS = RS, resVal = parseInt($('ycExportRes').value, 10) || 720, fps = parseInt($('ycExportFps').value, 10) || 30;
       const qual = ($('ycExportQuality') && $('ycExportQuality').value) || 'balanced';
-      let mixCtx = null, wake = null, rec = null, timer = null;
-      const hasVidAudioPre = !state.mutedGlobal && state.clips.some(c => c.type === 'video' && (c.volume ?? 1) > 0);
-      if (state.audioClips.length || hasVidAudioPre) {
-        try {
-          const AC = window.AudioContext || window.webkitAudioContext;
-          if (AC) { mixCtx = new AC(); if (mixCtx.state === 'suspended') mixCtx.resume().catch(() => {}); }
-        } catch (e) {}
-      }
+      let wake = null, rec = null, timer = null;
+      const scheduledAudio = [];
+
       try { wake = navigator.wakeLock ? await navigator.wakeLock.request('screen') : null; } catch (e) {}
       try {
-        setRenderScale(resVal / Math.min(VW, VH)); drawFrame();
-        const vidStream = canvas.captureStream(fps), tracks = [...vidStream.getVideoTracks()], scheduledAudio = [], bufCache = new Map();
-        const getBuf = async (ac, url) => { if (bufCache.has(url)) return bufCache.get(url); const arr = await (await fetch(url)).arrayBuffer(), b = await ac.decodeAudioData(arr); bufCache.set(url, b); return b; };
-        try {
-          const hasVidAudio = !state.mutedGlobal && state.clips.some(c => c.type === 'video' && (c.volume ?? 1) > 0);
-          if (state.audioClips.length || hasVidAudio) {
-            if (!mixCtx) mixCtx = new (window.AudioContext || window.webkitAudioContext)(); if (mixCtx.state === 'suspended') await mixCtx.resume();
-            const dest = mixCtx.createMediaStreamDestination(); let masterOut = dest;
-            if (state.audioEq && state.audioEq !== 'flat') {
-              const eq = mixCtx.createBiquadFilter();
-              if (state.audioEq === 'bass') { eq.type = 'lowshelf'; eq.frequency.value = 120; eq.gain.value = 6; }
-              else if (state.audioEq === 'vocal') { eq.type = 'peaking'; eq.frequency.value = 2200; eq.Q.value = 1.1; eq.gain.value = 5; }
-              else { eq.type = 'highshelf'; eq.frequency.value = 6000; eq.gain.value = 6; }
-              eq.connect(dest); masterOut = eq;
-            }
-            const maxEnd = state.totalDuration > 0 ? state.totalDuration : 9999;
+        // Cap canvas scaling cleanly so mobile GPUs never OOM
+        const targetScale = Math.min(2.2, Math.max(0.5, resVal / Math.min(VW, VH)));
+        setRenderScale(targetScale);
+        drawFrame();
+
+        const vidStream = canvas.captureStream(fps);
+        const tracks = [...vidStream.getVideoTracks()];
+        const hasVidAudio = !state.mutedGlobal && state.clips.some(c => c.type === 'video' && (c.volume ?? 1) > 0);
+        const hasAudioClips = state.audioClips.length > 0;
+        let hasRoutedAudio = false;
+
+        // ZERO-OOM STREAMING AUDIO MIX: Uses persistent WebAudio MediaElementSource instead of decoding 200MB video files into RAM!
+        if (hasVidAudio || hasAudioClips) {
+          const g = getStudioAudioGraph();
+          if (g) {
+            if (g.ac.state === 'suspended') await g.ac.resume().catch(() => {});
+            applyStudioAudioMode(true);
+
+            // 1. Route live forward video clips with 0 bytes extra RAM!
             if (hasVidAudio) {
               let accT = 0;
+              const maxEnd = state.totalDuration > 0 ? state.totalDuration : 9999;
               for (const c of state.clips) {
                 const effDur = getClipEffectiveDur(c);
                 const startT = state.splitLayout !== 'single' ? 0 : accT;
-                if (c.type === 'video' && (c.volume ?? 1) > 0 && c.url && startT < maxEnd) {
-                  try {
-                    const decoded = await getBuf(mixCtx, c.url), src = mixCtx.createBufferSource();
-                    if (c.reverse) {
-                      src.buffer = reverseAudioBuffer(mixCtx, decoded, c.trimStart, c.trimEnd);
-                      src.playbackRate.value = Math.max(0.25, Math.min(3.5, c.speed || 1));
-                      const gain = mixCtx.createGain(); gain.gain.value = Math.min(1, c.volume ?? 1); src.connect(gain); gain.connect(masterOut);
-                      const playDur = Math.min(src.buffer.duration, Math.max(0.05, (maxEnd - startT) * (c.speed || 1)));
-                      if (playDur > 0.05) scheduledAudio.push({ src, gain, offset: startT, trimStart: 0, playDur, baseVol: Math.min(1, c.volume ?? 1), isMusic: false, fadeIn: false, fadeOut: false, speed: c.speed || 1 });
-                    } else {
-                      src.buffer = decoded; src.playbackRate.value = Math.max(0.25, Math.min(3.5, c.speed || 1));
-                      const gain = mixCtx.createGain(); gain.gain.value = Math.min(1, c.volume ?? 1); src.connect(gain); gain.connect(masterOut);
-                      const playDur = Math.min(c.trimEnd - c.trimStart, Math.max(0.05, (maxEnd - startT) * (c.speed || 1)));
-                      if (playDur > 0.05) scheduledAudio.push({ src, gain, offset: startT, trimStart: c.trimStart, playDur, baseVol: Math.min(1, c.volume ?? 1), isMusic: false, fadeIn: false, fadeOut: false, speed: c.speed || 1 });
+                if (c.type === 'video' && (c.volume ?? 1) > 0 && c.mediaEl) {
+                  if (c.reverse) {
+                    // Only decode short reversed clips (<35MB) so reverse audio still works without OOM
+                    const sz = c.file && c.file.size ? c.file.size : 0;
+                    if (sz <= 35 * 1024 * 1024 && c.url && startT < maxEnd) {
+                      try {
+                        const arr = await (await fetch(c.url)).arrayBuffer();
+                        const decoded = await g.ac.decodeAudioData(arr);
+                        const src = g.ac.createBufferSource();
+                        src.buffer = reverseAudioBuffer(g.ac, decoded, c.trimStart, c.trimEnd);
+                        src.playbackRate.value = Math.max(0.25, Math.min(3.5, c.speed || 1));
+                        const gain = g.ac.createGain(); gain.gain.value = Math.min(1, c.volume ?? 1);
+                        src.connect(gain); gain.connect(g.masterIn);
+                        const playDur = Math.min(src.buffer.duration, Math.max(0.05, (maxEnd - startT) * (c.speed || 1)));
+                        if (playDur > 0.05) {
+                          scheduledAudio.push({ src, gain, offset: startT, trimStart: 0, playDur, baseVol: Math.min(1, c.volume ?? 1), isMusic: false, fadeIn: false, fadeOut: false, speed: c.speed || 1 });
+                          hasRoutedAudio = true;
+                        }
+                      } catch (e) {}
                     }
-                  } catch (e) {}
+                  } else {
+                    const route = ensureMediaAudioRoute(c.mediaEl);
+                    if (route) { setVideoAudioState(c, c.mediaEl); hasRoutedAudio = true; }
+                  }
                 }
                 accT += effDur;
               }
             }
+
+            // 2. Schedule lightweight music/voiceover tracks
+            const bufCache = new Map();
+            const maxEnd = state.totalDuration > 0 ? state.totalDuration : 9999;
             for (const a of state.audioClips) {
-              if (a.startAt >= maxEnd) continue;
+              if (a.startAt >= maxEnd || !a.url) continue;
+              const sz = a.file && a.file.size ? a.file.size : 0;
+              if (sz > 35 * 1024 * 1024) continue;
               try {
-                const decoded = await getBuf(mixCtx, a.url), src = mixCtx.createBufferSource();
+                let decoded = bufCache.get(a.url);
+                if (!decoded) {
+                  const arr = await (await fetch(a.url)).arrayBuffer();
+                  decoded = await g.ac.decodeAudioData(arr);
+                  bufCache.set(a.url, decoded);
+                }
+                const src = g.ac.createBufferSource();
                 src.buffer = decoded;
                 const vRate = voiceFxRate(a);
                 src.playbackRate.value = Math.max(0.5, Math.min(2.5, (a.speed || 1) * vRate));
-                const gain = mixCtx.createGain(), baseVol = Math.min(1, Math.max(0, a.volume ?? 1));
+                const gain = g.ac.createGain(), baseVol = Math.min(1, Math.max(0, a.volume ?? 1));
                 gain.gain.value = baseVol;
-                let tail = gain;
                 if (a.voiceFx === 'radio') {
-                  const bp = mixCtx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1400; bp.Q.value = 2.2;
+                  const bp = g.ac.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1400; bp.Q.value = 2.2;
                   src.connect(bp); bp.connect(gain);
                 } else if (a.voiceFx === 'echo') {
-                  const delay = mixCtx.createDelay(0.5); delay.delayTime.value = 0.22;
-                  const fb = mixCtx.createGain(); fb.gain.value = 0.35;
+                  const delay = g.ac.createDelay(0.5); delay.delayTime.value = 0.22;
+                  const fb = g.ac.createGain(); fb.gain.value = 0.35;
                   src.connect(gain); src.connect(delay); delay.connect(fb); fb.connect(gain);
                 } else {
                   src.connect(gain);
                 }
-                tail.connect(masterOut);
+                gain.connect(g.masterIn);
                 const playDur = Math.min(a.trimEnd - a.trimStart, Math.max(0.05, (maxEnd - a.startAt) * (a.speed || 1)));
-                if (playDur > 0.05) scheduledAudio.push({ src, gain, offset: a.startAt, trimStart: a.trimStart, playDur, baseVol, isMusic: !isVoice(a), fadeIn: !!a.fadeIn, fadeOut: !!a.fadeOut, speed: a.speed || 1 });
+                if (playDur > 0.05) {
+                  scheduledAudio.push({ src, gain, offset: a.startAt, trimStart: a.trimStart, playDur, baseVol, isMusic: !isVoice(a), fadeIn: !!a.fadeIn, fadeOut: !!a.fadeOut, speed: a.speed || 1 });
+                  hasRoutedAudio = true;
+                }
               } catch (e) {}
             }
-            if (scheduledAudio.length) tracks.push(...dest.stream.getAudioTracks());
+
+            if (hasRoutedAudio) {
+              const aTracks = g.exportDest.stream.getAudioTracks();
+              if (aTracks.length) tracks.push(...aTracks);
+            }
           }
-        } catch (e) {}
+        }
 
         for (const c of state.clips) { if (c.reverse && c.type === 'video') { status.textContent = 'Preparing reverse clips...'; await ensureReverse(c); } }
-        status.textContent = 'Seeking clips...';
+        status.textContent = 'Pre-buffering video...';
         for (const c of state.clips) {
           if (c.type === 'video' && c.mediaEl) {
-            c.mediaEl.currentTime = c.trimStart;
-            await new Promise(r => { const onS = () => { c.mediaEl.removeEventListener('seeked', onS); r(); }; c.mediaEl.addEventListener('seeked', onS); setTimeout(r, 400); });
+            mountMediaEl(c.mediaEl);
+            c.mediaEl.pause();
+            try { c.mediaEl.currentTime = c.trimStart; } catch (e) {}
+            await new Promise(r => {
+              let done = false;
+              const fin = () => { if (done) return; done = true; c.mediaEl.removeEventListener('seeked', fin); c.mediaEl.removeEventListener('canplay', fin); r(); };
+              c.mediaEl.addEventListener('seeked', fin);
+              c.mediaEl.addEventListener('canplay', fin);
+              setTimeout(fin, 900);
+            });
           }
         }
         if (exportAbort) throw new Error('aborted');
 
-        const baseBps = resVal >= 1080 ? 8500000 : resVal <= 480 ? 1800000 : 4500000;
-        const bps = Math.round(baseBps * (qual === 'high' ? 1.45 : qual === 'compact' ? 0.6 : 1) * (fps >= 60 ? 1.35 : 1));
+        // Fast, real-time encoder bitrates & hardware-friendly codec priority (H.264 / VP8 BEFORE slow software VP9!)
+        const baseBps = resVal >= 1080 ? 5500000 : resVal <= 480 ? 1800000 : 3500000;
+        const bps = Math.min(8000000, Math.round(baseBps * (qual === 'high' ? 1.3 : qual === 'compact' ? 0.65 : 1) * (fps >= 60 ? 1.2 : 1)));
         const combined = new MediaStream(tracks);
-        const candidates = ['video/mp4;codecs=avc1,mp4a', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'];
-        const mime = candidates.find(m => MediaRecorder.isTypeSupported(m)) || '', chunks = [];
-        try { rec = mime ? new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: bps }) : new MediaRecorder(combined); } catch (e) { rec = new MediaRecorder(combined); }
-        rec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+        const candidates = [
+          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'video/mp4;codecs=avc1,mp4a',
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=vp8',
+          'video/webm;codecs=vp9,opus',
+          'video/webm',
+          'video/mp4'
+        ];
+        const mime = candidates.find(m => { try { return MediaRecorder.isTypeSupported(m); } catch (e) { return false; } }) || '';
+        const chunks = [];
+        try { rec = mime ? new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: bps }) : new MediaRecorder(combined); }
+        catch (e) { rec = new MediaRecorder(combined); }
+        activeExportRec = rec;
+
+        let recErr = null;
+        rec.ondataavailable = e => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+        rec.onerror = e => { recErr = (e && e.error) || new Error('Recorder error'); exportAbort = true; };
         const donePromise = new Promise(res => { rec.onstop = res; });
 
-        if (mixCtx && scheduledAudio.length) {
-          const t0 = mixCtx.currentTime + 0.05;
+        if (studioAudio && scheduledAudio.length) {
+          const t0 = studioAudio.ac.currentTime + 0.06;
           const voiceSpans = state.autoDucking ? state.audioClips.filter(isVoice).map(v => ({ s: v.startAt, e: v.startAt + audioEffDur(v) })) : [];
           for (const item of scheduledAudio) {
-            const wallDur = item.playDur / (item.speed || 1), sTime = t0 + item.offset, eTime = sTime + wallDur, g = item.gain.gain;
-            g.setValueAtTime(item.fadeIn ? 0.001 : item.baseVol, sTime);
-            if (item.fadeIn && wallDur > 0.2) g.linearRampToValueAtTime(item.baseVol, sTime + Math.min(0.8, wallDur * 0.4));
-            if (item.isMusic && voiceSpans.length) for (const vs of voiceSpans) { const ds = Math.max(sTime, t0 + vs.s), de = Math.min(eTime, t0 + vs.e); if (de > ds) { g.setValueAtTime(item.baseVol * 0.28, ds); g.setValueAtTime(item.baseVol, de); } }
-            if (item.fadeOut && wallDur > 0.2) { g.setValueAtTime(item.baseVol, Math.max(sTime, eTime - Math.min(0.8, wallDur * 0.4))); g.linearRampToValueAtTime(0.001, eTime); }
+            const wallDur = item.playDur / (item.speed || 1), sTime = t0 + item.offset, eTime = sTime + wallDur, gg = item.gain.gain;
+            gg.setValueAtTime(item.fadeIn ? 0.001 : item.baseVol, sTime);
+            if (item.fadeIn && wallDur > 0.2) gg.linearRampToValueAtTime(item.baseVol, sTime + Math.min(0.8, wallDur * 0.4));
+            if (item.isMusic && voiceSpans.length) for (const vs of voiceSpans) { const ds = Math.max(sTime, t0 + vs.s), de = Math.min(eTime, t0 + vs.e); if (de > ds) { gg.setValueAtTime(item.baseVol * 0.28, ds); gg.setValueAtTime(item.baseVol, de); } }
+            if (item.fadeOut && wallDur > 0.2) { gg.setValueAtTime(item.baseVol, Math.max(sTime, eTime - Math.min(0.8, wallDur * 0.4))); gg.linearRampToValueAtTime(0.001, eTime); }
             item.src.start(sTime, item.trimStart, item.playDur);
           }
         }
 
-        state.playhead = 0; drawFrame(); rec.start(250); startPlayback();
-        status.textContent = 'Exporting 0%...';
+        state.playhead = 0; drawFrame();
+        rec.start(1000); // 1-second chunks = far fewer GC stutters on long 20s-300s exports!
+        startPlayback();
+        status.textContent = `Exporting 0% (0:00 / ${fmtTime(state.totalDuration)})`;
         await new Promise(res => {
           timer = setInterval(() => {
             const pct = state.totalDuration > 0 ? Math.min(100, Math.round((state.playhead / state.totalDuration) * 100)) : 100;
-            bar.style.width = pct + '%'; status.textContent = `Exporting ${pct}%...`;
+            bar.style.width = pct + '%'; status.textContent = `Exporting ${pct}% (${fmtTime(state.playhead)} / ${fmtTime(state.totalDuration)})`;
             if (!state.isPlaying || exportAbort) { clearInterval(timer); timer = null; res(); }
-          }, 100);
+          }, 200);
         });
-        drawFrame(); await sleep(350);
+        drawFrame(); await sleep(300);
+        if (rec.state === 'paused') { try { rec.resume(); } catch (e) {} }
         if (rec.state !== 'inactive') rec.stop();
         await donePromise;
+        if (recErr) throw recErr;
         if (exportAbort) throw new Error('aborted');
 
         const type = ((rec && rec.mimeType) || mime || 'video/webm').split(';')[0], ext = type.includes('mp4') ? 'mp4' : 'webm', blob = new Blob(chunks, { type }), fileName = `YugaCut_Pro_${Date.now()}.${ext}`;
@@ -3160,12 +3471,14 @@
         setTimeout(() => URL.revokeObjectURL(a.href), 60000);
         status.textContent = 'Saved! Check your Downloads.';
       } catch (e) {
-        if (!exportAbort) { status.textContent = 'Export failed. Try 720p/480p or shorter clip.'; showToast('Export failed.'); }
+        if (!exportAbort) { status.textContent = 'Export failed. Try 720p/480p or 30fps.'; showToast('Export failed — try 720p 30fps.'); }
       } finally {
+        activeExportRec = null;
         if (timer) clearInterval(timer);
+        scheduledAudio.forEach(it => { try { it.src.stop(); it.src.disconnect(); } catch (e) {} });
         try { if (rec && rec.state !== 'inactive') rec.stop(); } catch (e) {}
         pausePlayback(); state.isExporting = false;
-        if (mixCtx) mixCtx.close().catch(() => {});
+        applyStudioAudioMode(false);
         if (wake) wake.release().catch(() => {});
         setRenderScale(prevRS); state.playhead = 0; syncScrollToPlayhead(); seekTo(0, true);
         btn.disabled = false; sBtn.disabled = false;
