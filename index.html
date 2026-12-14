@@ -2474,13 +2474,26 @@
             }
             if (v.paused) safePlayVideo(v);
             buffering = v.seeking || v.readyState < 2;
+            if (buffering && (now - lastClipSeekAt) > 1500) {
+              state.playhead += dt;
+              buffering = false;
+            }
             droveByVideo = true;
           } else if (v.seeking || v.readyState < 2) {
-            // Decoder is buffering: hold playhead steady instead of running ahead!
-            buffering = true;
+            // Decoder is buffering: hold playhead briefly, but never stall export forever!
+            if ((now - lastClipSeekAt) > 1500) {
+              if (info.clipDur - info.localOffset < 0.25) {
+                state.playhead = clipStart + info.clipDur + 0.005;
+                lastActiveClipId = null;
+              } else {
+                state.playhead += dt;
+              }
+            } else {
+              buffering = true;
+            }
             droveByVideo = true;
             if (v.paused) safePlayVideo(v);
-          } else if ((now - lastClipSeekAt) > 250 && (v.ended || v.currentTime >= c.trimEnd - 0.03)) {
+          } else if ((now - lastClipSeekAt) > 250 && (v.ended || v.currentTime >= c.trimEnd - 0.08 || (isFinite(v.duration) && v.duration > 0 && v.currentTime >= v.duration - 0.08))) {
             state.playhead = clipStart + info.clipDur + 0.005;
             lastActiveClipId = null;
             droveByVideo = true;
@@ -2489,8 +2502,17 @@
             const vidPlayhead = clipStart + Math.max(0, (v.currentTime - c.trimStart) / sp);
             if ((now - lastClipSeekAt) < 250 && Math.abs(v.currentTime - target) > 0.5) {
               buffering = true;
-            } else {
+            } else if (vidPlayhead > state.playhead + 0.001) {
               state.playhead = Math.max(state.playhead, Math.min(clipStart + info.clipDur, vidPlayhead));
+              lastClipSeekAt = now;
+            } else if ((now - lastClipSeekAt) > 1500) {
+              // Decoder stalled without advancing currentTime: force-advance so export never freezes
+              if (info.clipDur - info.localOffset < 0.25) {
+                state.playhead = clipStart + info.clipDur + 0.005;
+                lastActiveClipId = null;
+              } else {
+                state.playhead += dt;
+              }
             }
             droveByVideo = true;
           } else {
